@@ -1,19 +1,15 @@
-import { createWriteStream, mkdirSync, statSync, unlinkSync } from 'node:fs';
+import { createWriteStream, existsSync, mkdirSync, statSync, unlinkSync } from 'node:fs';
 import { join } from 'node:path';
 import { execSync } from 'node:child_process';
 import { createDecipheriv } from 'node:crypto';
 import axios from 'axios';
+import type { AxiosInstance } from 'axios';
 import chalk from 'chalk';
-import ora from 'ora';
+import ora, { type Ora } from 'ora';
 import { getVideoDetail, getPlayUrl, getAliveBaseInfo, getLookbackList } from '../api/course.js';
-import { getH5AuthContext } from './course.js';
+import { buildTree, flattenLessons, getH5AuthContext } from './course.js';
 import { createH5ApiClient } from '../api/client.js';
-
-// ── Filename sanitization ──────────────────────────────────────────
-
-function sanitizeFileName(name: string): string {
-  return name.replace(/[/\\:*?"<>|]/g, '_').trim();
-}
+import { parseRangeSpec, resolveOutputDir, sanitizeFileName } from '../utils/path.js';
 
 // ── Video URL decoding ─────────────────────────────────────────────
 
@@ -71,20 +67,20 @@ function formatSpeed(bytesPerSec: number): string {
 async function downloadFile(
   url: string,
   destPath: string,
-  spinner: ora.Ora,
+  spinner: Ora,
 ): Promise<void> {
   const response = await axios.get(url, {
     responseType: 'stream',
     timeout: 30000,
   });
 
-  const totalLength = parseInt(response.headers['content-length'] || '0', 10);
+  const totalLength = parseInt(String(response.headers['content-length'] || '0'), 10);
   let downloaded = 0;
   let lastTime = Date.now();
   let lastDownloaded = 0;
 
   // Check if it's an m3u8 playlist
-  const contentType = response.headers['content-type'] || '';
+  const contentType = String(response.headers['content-type'] || '');
   if (
     contentType.includes('mpegurl') ||
     contentType.includes('application/vnd.apple.mpegurl') ||
@@ -172,6 +168,104 @@ function decryptSegment(encrypted: Buffer, key: Buffer, iv: Buffer): Buffer {
   return Buffer.concat([decipher.update(encrypted), decipher.final()]);
 }
 
+async function fetchSegmentWithRetry(
+  url: string,
+  headers: Record<string, string>,
+  maxRetries = 5,
+): Promise<Buffer> {
+  let lastErr: unknown;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      const resp = await axios.get(url, {
+        responseType: 'arraybuffer',
+        timeout: 30000,
+        headers,
+      });
+      return Buffer.from(resp.data as ArrayBuffer);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < maxRetries) {
+        const delayMs = Math.min(500 * Math.pow(2, attempt), 8000);
+        await new Promise((r) => setTimeout(r, delayMs));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function downloadHlsSegments(
+  segments: string[],
+  outputPath: string,
+  cdnHeaders: Record<string, string>,
+  spinner: Ora,
+  aesKey?: Buffer,
+  iv?: Buffer,
+  concurrency = 8,
+): Promise<void> {
+  const total = segments.length;
+  const writeStream = createWriteStream(outputPath);
+  const ready = new Map<number, Buffer>();
+  let nextFetch = 0;
+  let nextWrite = 0;
+  let completed = 0;
+  let downloadedBytes = 0;
+  let aborted = false;
+  let writeChain: Promise<void> = Promise.resolve();
+
+  const flushReady = () => {
+    writeChain = writeChain.then(async () => {
+      while (ready.has(nextWrite)) {
+        const buf = ready.get(nextWrite)!;
+        ready.delete(nextWrite);
+        nextWrite++;
+        await new Promise<void>((resolve, reject) => {
+          writeStream.write(buf, (err) => {
+            if (err) reject(err);
+            else resolve();
+          });
+        });
+      }
+    });
+    return writeChain;
+  };
+
+  const worker = async () => {
+    while (!aborted) {
+      const idx = nextFetch++;
+      if (idx >= total) return;
+
+      const raw = await fetchSegmentWithRetry(segments[idx], cdnHeaders);
+      if (aborted) return;
+
+      const chunk = aesKey && iv ? decryptSegment(raw, aesKey, iv) : raw;
+      downloadedBytes += raw.length;
+      completed++;
+      spinner.text = `下载分片 ${completed}/${total} (${formatBytes(downloadedBytes)})`;
+
+      ready.set(idx, chunk);
+      await flushReady();
+    }
+  };
+
+  try {
+    const workerCount = Math.min(concurrency, total);
+    await Promise.all(Array.from({ length: workerCount }, () => worker()));
+    await writeChain;
+  } catch (err) {
+    aborted = true;
+    writeStream.destroy();
+    try { unlinkSync(outputPath); } catch { /* ignore */ }
+    throw err;
+  }
+
+  await new Promise<void>((resolve, reject) => {
+    writeStream.end((err: Error | null | undefined) => {
+      if (err) reject(err);
+      else resolve();
+    });
+  });
+}
+
 // ── ffmpeg conversion ───────────────────────────────────────────────
 
 function hasFfmpeg(): boolean {
@@ -199,7 +293,7 @@ async function downloadLiveReplay(
   courseId: string,
   lessonId: string,
   outputPath: string,
-  spinner: ora.Ora,
+  spinner: Ora,
 ): Promise<void> {
   // Phase A: get base info (title, alive_state)
   spinner.text = '正在获取直播回放信息...';
@@ -283,59 +377,90 @@ async function downloadLiveReplay(
     iv = Buffer.from(m3u8Info.ivHex.padStart(32, '0'), 'hex');
   }
 
-  // Phase E: download segments (decrypt if encrypted)
-  const total = m3u8Info.segments.length;
-  const writeStream = createWriteStream(outputPath);
-  let downloadedBytes = 0;
-
-  try {
-    for (let i = 0; i < total; i++) {
-      spinner.text = `下载分片 ${i + 1}/${total} (${formatBytes(downloadedBytes)})`;
-
-      const segResp = await axios.get(m3u8Info.segments[i], {
-        responseType: 'arraybuffer',
-        timeout: 30000,
-        headers: cdnHeaders,
-      });
-
-      let chunk = Buffer.from(segResp.data as ArrayBuffer);
-      if (aesKey && iv) {
-        chunk = decryptSegment(chunk, aesKey, iv);
-      }
-      downloadedBytes += segResp.data.byteLength;
-
-      await new Promise<void>((resolve, reject) => {
-        writeStream.write(chunk, (err) => {
-          if (err) reject(err);
-          else resolve();
-        });
-      });
-    }
-  } catch (err) {
-    writeStream.destroy();
-    try { unlinkSync(outputPath); } catch { /* ignore */ }
-    throw err;
-  }
-
-  await new Promise<void>((resolve, reject) => {
-    writeStream.end((err: Error | null | undefined) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
+  // Phase E: download segments concurrently (decrypt if encrypted)
+  await downloadHlsSegments(m3u8Info.segments, outputPath, cdnHeaders, spinner, aesKey, iv);
 }
 
 // ── DRM video download ─────────────────────────────────────────────
 
+interface SelectedDrmStream {
+  key: string;
+  url: string;
+  isHls: boolean;
+}
+
+function selectDrmStream(
+  playList: Record<string, Record<string, unknown>>,
+  quality?: string,
+  audioOnly?: boolean,
+): SelectedDrmStream {
+  const entries = Object.entries(playList).filter(
+    ([, v]) => typeof v?.play_url === 'string' && v.play_url.length > 0,
+  );
+
+  if (entries.length === 0) {
+    throw new Error('getPlayUrl 响应中没有可用的播放地址');
+  }
+
+  const normalized = (audioOnly ? 'mp3' : quality)?.toLowerCase().trim();
+  if (normalized) {
+    const exact = entries.find(([k]) => k.toLowerCase() === normalized);
+    if (exact) {
+      return {
+        key: exact[0],
+        url: exact[1].play_url as string,
+        isHls: exact[0].toLowerCase().includes('hls') || (exact[1].play_url as string).includes('.m3u8'),
+      };
+    }
+    const hlsMatch = entries.find(([k]) => k.toLowerCase() === `${normalized}_hls`);
+    if (hlsMatch) {
+      return {
+        key: hlsMatch[0],
+        url: hlsMatch[1].play_url as string,
+        isHls: true,
+      };
+    }
+    const partial = entries.find(([k]) => k.toLowerCase().includes(normalized));
+    if (partial) {
+      return {
+        key: partial[0],
+        url: partial[1].play_url as string,
+        isHls: partial[0].toLowerCase().includes('hls') || (partial[1].play_url as string).includes('.m3u8'),
+      };
+    }
+    throw new Error(
+      `未找到清晰度/格式 "${normalized}"，可用: ${entries.map(([k]) => k).join(', ')}`,
+    );
+  }
+
+  const preferredOrder = ['1080p_hls', '720p_hls', '480p_hls', '360p_hls'];
+  for (const key of preferredOrder) {
+    const found = entries.find(([k]) => k === key);
+    if (found) {
+      return { key: found[0], url: found[1].play_url as string, isHls: true };
+    }
+  }
+  const anyHls = entries.find(([k]) => k.endsWith('_hls'));
+  if (anyHls) {
+    return { key: anyHls[0], url: anyHls[1].play_url as string, isHls: true };
+  }
+  return {
+    key: entries[0][0],
+    url: entries[0][1].play_url as string,
+    isHls: (entries[0][1].play_url as string).includes('.m3u8'),
+  };
+}
+
 async function downloadDrmVideo(
-  h5Client: ReturnType<typeof import('../api/client.js')['createH5ApiClient']>,
+  h5Client: AxiosInstance,
   koToken: string,
   appId: string,
   userId: string,
   playSign: string,
-  outputPath: string,
-  spinner: ora.Ora,
-): Promise<void> {
+  outputBasePath: string,
+  spinner: Ora,
+  options: { quality?: string; audioOnly?: boolean } = {},
+): Promise<{ outputPath: string; streamKey: string; isHls: boolean }> {
   // Phase A: get play URL via getPlayUrl API
   const playResult = await getPlayUrl(h5Client, koToken, {
     orgAppId: appId,
@@ -360,13 +485,16 @@ async function downloadDrmVideo(
     );
   }
 
-  const hlsEntry = playList['720p_hls']
-    || Object.entries(playList).find(([k]) => k.endsWith('_hls'))?.[1];
+  const stream = selectDrmStream(playList, options.quality, options.audioOnly);
 
-  const m3u8Url = hlsEntry?.play_url as string | undefined;
-  if (!m3u8Url) {
-    throw new Error('未找到可播放的 HLS 流');
+  if (!stream.isHls) {
+    const ext = stream.key.toLowerCase().includes('mp3') ? '.mp3' : '.mp4';
+    const destPath = `${outputBasePath}${ext}`;
+    await downloadFile(stream.url, destPath, spinner);
+    return { outputPath: destPath, streamKey: stream.key, isHls: false };
   }
+
+  const outputPath = `${outputBasePath}.ts`;
 
   // Headers to mimic browser behavior (CDN may reject without these)
   const cdnHeaders = {
@@ -378,14 +506,15 @@ async function downloadDrmVideo(
   spinner.text = '正在下载播放列表...';
   let m3u8Text: string;
   try {
-    const m3u8Resp = await axios.get(m3u8Url, { responseType: 'text', headers: cdnHeaders });
+    const m3u8Resp = await axios.get(stream.url, { responseType: 'text', headers: cdnHeaders });
     m3u8Text = m3u8Resp.data as string;
   } catch (err) {
     throw new Error(
-      `下载播放列表失败 (${(err as { response?: { status: number } }).response?.status ?? '网络错误'}): ${m3u8Url}`,
-    ), { cause: err };
+      `下载播放列表失败 (${(err as { response?: { status: number } }).response?.status ?? '网络错误'}): ${stream.url}`,
+      { cause: err },
+    );
   }
-  const m3u8Info = parseM3U8(m3u8Text, m3u8Url);
+  const m3u8Info = parseM3U8(m3u8Text, stream.url);
 
   if (m3u8Info.segments.length === 0) {
     throw new Error('播放列表中无视频分片');
@@ -406,127 +535,166 @@ async function downloadDrmVideo(
 
   const iv = Buffer.from(m3u8Info.ivHex.padStart(32, '0'), 'hex');
 
-  // Phase D: download and decrypt segments
-  const total = m3u8Info.segments.length;
-  const writeStream = createWriteStream(outputPath);
-  let downloadedBytes = 0;
-
-  try {
-    for (let i = 0; i < total; i++) {
-      spinner.text = `下载分片 ${i + 1}/${total} (${formatBytes(downloadedBytes)})`;
-
-      const segResp = await axios.get(m3u8Info.segments[i], {
-        responseType: 'arraybuffer',
-        timeout: 30000,
-        headers: cdnHeaders,
-      });
-
-      const encrypted = Buffer.from(segResp.data as ArrayBuffer);
-      const decrypted = decryptSegment(encrypted, aesKey, iv);
-      downloadedBytes += encrypted.length;
-
-      await new Promise<void>((resolve, reject) => {
-        writeStream.write(decrypted, (err) => {
-          if (err) reject(err);
-          else resolve();
-        });
-      });
-    }
-  } catch (err) {
-    writeStream.destroy();
-    try { unlinkSync(outputPath); } catch { /* ignore */ }
-    throw err;
-  }
-
-  await new Promise<void>((resolve, reject) => {
-    writeStream.end((err: Error | null | undefined) => {
-      if (err) reject(err);
-      else resolve();
-    });
-  });
+  // Phase D: download and decrypt segments concurrently
+  await downloadHlsSegments(m3u8Info.segments, outputPath, cdnHeaders, spinner, aesKey, iv);
+  return { outputPath, streamKey: stream.key, isHls: true };
 }
 
-// ── Main download function ─────────────────────────────────────────
+// ── Shared download core ────────────────────────────────────────────
+
+export interface DownloadContext {
+  appId: string;
+  userId: string;
+  title: string;
+  h5Client: AxiosInstance;
+  koToken: string;
+  cookies?: Record<string, string>;
+}
 
 export interface DownloadOptions {
   quality?: string;
+  audioOnly?: boolean;
+  outputDir?: string;
+  fileName?: string;
+  force?: boolean;
+  json?: boolean;
+  all?: boolean;
+  range?: string;
+  prefixIndex?: boolean;
+  subfolder?: boolean;
+  concurrency?: number;
 }
 
-export async function downloadVideo(
-  courseId: string,
+export interface DownloadResult {
+  lessonId: string;
+  title: string;
+  outputPath: string;
+  sizeBytes?: number;
+  skipped: boolean;
+  format: string;
+  stream?: string;
+}
+
+function findExistingFile(basePath: string, exts: string[]): { path: string; size: number } | null {
+  for (const ext of exts) {
+    const candidate = `${basePath}${ext}`;
+    if (existsSync(candidate)) {
+      try {
+        const stat = statSync(candidate);
+        if (stat.size > 0) return { path: candidate, size: stat.size };
+      } catch { /* ignore */ }
+    }
+  }
+  return null;
+}
+
+export async function downloadAttachment(
+  url: string,
+  destPath: string,
+  label?: string,
+  json = false,
+): Promise<{ path: string; sizeBytes: number; skipped: boolean }> {
+  if (existsSync(destPath)) {
+    const stat = statSync(destPath);
+    if (stat.size > 0) {
+      if (!json) {
+        console.log(chalk.yellow(`文件已存在，跳过: ${destPath} (${formatBytes(stat.size)})`));
+      }
+      return { path: destPath, sizeBytes: stat.size, skipped: true };
+    }
+  }
+
+  const spinner = json ? ora({ isSilent: true }) : ora(`正在下载附件: ${label || destPath}`).start();
+  try {
+    await downloadFile(url, destPath, spinner);
+    const size = statSync(destPath).size;
+    if (!json) spinner.succeed(chalk.green(`附件下载完成: ${destPath} (${formatBytes(size)})`));
+    return { path: destPath, sizeBytes: size, skipped: false };
+  } catch (err) {
+    if (!json) spinner.fail(chalk.red(`附件下载失败: ${err instanceof Error ? err.message : String(err)}`));
+    throw err;
+  }
+}
+
+export async function downloadWithContext(
+  ctx: DownloadContext,
+  targetCourseId: string,
   lessonId: string,
   options: DownloadOptions = {},
-): Promise<void> {
-  const spinner = ora('正在获取视频信息...').start();
+): Promise<DownloadResult> {
+  const quiet = Boolean(options.json);
+  const spinner = ora({ text: '正在获取视频信息...', isSilent: quiet }).start();
 
   try {
-    const { course, h5Client, koToken } = await getH5AuthContext(courseId);
+    const baseDir = resolveOutputDir(options.outputDir, ctx.title || targetCourseId);
+    mkdirSync(baseDir, { recursive: true });
 
     // ── Live replay path (l_ prefix) ────────────────────────────────
     if (lessonId.startsWith('l_')) {
-      // _alive APIs require xiaoecloud.com domain (xiaoeknow.com returns 11302)
-      const aliveBaseUrl = h5Client.defaults.baseURL?.replace('xiaoeknow.com', 'xiaoecloud.com')
-        || h5Client.defaults.baseURL;
-      const aliveClient = aliveBaseUrl !== h5Client.defaults.baseURL
+      const aliveBaseUrl = ctx.h5Client.defaults.baseURL?.replace('xiaoeknow.com', 'xiaoecloud.com')
+        || ctx.h5Client.defaults.baseURL;
+      const aliveClient = aliveBaseUrl !== ctx.h5Client.defaults.baseURL
         ? createH5ApiClient(aliveBaseUrl!)
-        : h5Client;
+        : ctx.h5Client;
 
       spinner.text = '正在获取直播回放信息...';
 
-      const baseResult = await getAliveBaseInfo(aliveClient, koToken, {
+      const baseResult = await getAliveBaseInfo(aliveClient, ctx.koToken, {
         resourceId: lessonId,
-        productId: courseId,
+        productId: targetCourseId,
       });
 
       if (baseResult.code !== 0) {
-        spinner.fail(chalk.red(`获取直播信息失败: ${baseResult.msg}`));
-        return;
+        throw new Error(`获取直播信息失败: ${baseResult.msg}`);
       }
 
       const { alive_info, alive_conf } = baseResult.data;
       const title = alive_info.title || lessonId;
 
       if (alive_info.alive_state !== 3) {
-        spinner.fail(chalk.red('该直播尚未结束，无法下载回放'));
-        return;
+        throw new Error('该直播尚未结束，无法下载回放');
       }
-
       if (!alive_conf.is_lookback) {
-        spinner.fail(chalk.red('该直播不支持回放'));
-        return;
+        throw new Error('该直播不支持回放');
       }
 
-      const courseDir = join('xiaoetong_download', sanitizeFileName(course.title || courseId));
-      const videoName = sanitizeFileName(title);
-      const outputPath = join(courseDir, `${videoName}.ts`);
+      const videoName = sanitizeFileName(options.fileName || title);
+      const basePath = join(baseDir, videoName);
+      const outputPath = `${basePath}.ts`;
 
-      mkdirSync(courseDir, { recursive: true });
-
-      try {
-        const stat = statSync(outputPath);
-        if (stat.size > 0) {
-          spinner.info(chalk.yellow(`文件已存在: ${outputPath} (${formatBytes(stat.size)})`));
-          return;
+      if (!options.force) {
+        const existing = findExistingFile(basePath, ['.mp4', '.ts']);
+        if (existing) {
+          spinner.info(chalk.yellow(`文件已存在: ${existing.path} (${formatBytes(existing.size)})`));
+          return {
+            lessonId,
+            title,
+            outputPath: existing.path,
+            sizeBytes: existing.size,
+            skipped: true,
+            format: 'live_replay',
+          };
         }
-      } catch { /* file doesn't exist, proceed */ }
+      }
 
       spinner.succeed(chalk.green(`${title} (直播回放)`));
-      console.log(chalk.gray('使用 HLS 分片下载模式'));
-      console.log(chalk.gray(`保存到: ${outputPath}`));
-      console.log();
+      if (!quiet) {
+        console.log(chalk.gray('使用 HLS 分片下载模式'));
+        console.log(chalk.gray(`保存到: ${outputPath}`));
+        console.log();
+      }
 
-      const downloadSpinner = ora('正在获取回放播放地址...').start();
+      const downloadSpinner = ora({ text: '正在获取回放播放地址...', isSilent: quiet }).start();
       await downloadLiveReplay(
         aliveClient,
-        koToken,
-        course.app_id,
-        courseId,
+        ctx.koToken,
+        ctx.appId,
+        targetCourseId,
         lessonId,
         outputPath,
         downloadSpinner,
       );
 
-      // Convert .ts to .mp4 with ffmpeg
       let finalPath = outputPath;
       if (hasFfmpeg()) {
         downloadSpinner.text = '正在转换为 mp4...';
@@ -535,116 +703,133 @@ export async function downloadVideo(
           downloadSpinner.succeed(chalk.green(`下载完成: ${finalPath}`));
         } catch {
           downloadSpinner.succeed(chalk.green(`下载完成: ${outputPath}`));
-          console.log(chalk.yellow('提示: ffmpeg 转换失败，已保留 .ts 文件'));
+          if (!quiet) console.log(chalk.yellow('提示: ffmpeg 转换失败，已保留 .ts 文件'));
         }
       } else {
         downloadSpinner.succeed(chalk.green(`下载完成: ${outputPath}`));
-        console.log(
-          chalk.yellow('提示: 未检测到 ffmpeg，文件保存为 .ts 格式') + '\n' +
-          chalk.yellow('      安装 ffmpeg 后可自动转为 .mp4:') + '\n' +
-          chalk.cyan('      macOS: brew install ffmpeg'),
-        );
+        if (!quiet) {
+          console.log(
+            chalk.yellow('提示: 未检测到 ffmpeg，文件保存为 .ts 格式') + '\n' +
+            chalk.cyan('      macOS: brew install ffmpeg'),
+          );
+        }
       }
-      return;
+      const sizeBytes = existsSync(finalPath) ? statSync(finalPath).size : undefined;
+      return { lessonId, title, outputPath: finalPath, sizeBytes, skipped: false, format: 'live_replay' };
     }
 
     // ── Video path (v_ prefix) ──────────────────────────────────────
     spinner.text = '正在获取视频详情...';
 
-    const videoResult = await getVideoDetail(h5Client, koToken, {
+    const videoResult = await getVideoDetail(ctx.h5Client, ctx.koToken, {
       resourceId: lessonId,
-      productId: courseId,
+      productId: targetCourseId,
     });
 
     if (videoResult.code !== 0) {
-      spinner.fail(chalk.red(`获取视频详情失败: ${videoResult.msg}`));
-      return;
+      throw new Error(`获取视频详情失败: ${videoResult.msg}`);
     }
 
     const { video_info, video_urls } = videoResult.data;
-
     if (!video_info) {
-      spinner.fail(chalk.red('未找到视频信息，请确认课时 ID 是否为视频类型'));
-      return;
+      throw new Error('未找到视频信息，请确认课时 ID 是否为视频类型');
     }
+
+    const rawTitle = video_info.file_name
+      ? video_info.file_name.replace(/\.mp4$/i, '')
+      : lessonId;
+    const videoName = sanitizeFileName(options.fileName || rawTitle);
+    const basePath = join(baseDir, videoName);
 
     if (video_info.is_drm) {
-      // DRM path: use getPlayUrl → m3u8 → AES decrypt → merge
-      const courseDir = join('xiaoetong_download', sanitizeFileName(course.title || courseId));
-      const videoName = sanitizeFileName(
-        video_info.file_name
-          ? video_info.file_name.replace(/\.mp4$/i, '')
-          : lessonId,
-      );
-      const outputPath = join(courseDir, `${videoName}.ts`);
+      const checkExts = options.audioOnly || options.quality?.toLowerCase() === 'mp3'
+        ? ['.mp3']
+        : ['.mp4', '.ts'];
 
-      mkdirSync(courseDir, { recursive: true });
-
-      try {
-        const stat = statSync(outputPath);
-        if (stat.size > 0) {
-          spinner.info(chalk.yellow(`文件已存在: ${outputPath} (${formatBytes(stat.size)})`));
-          return;
+      if (!options.force) {
+        const existing = findExistingFile(basePath, checkExts);
+        if (existing) {
+          spinner.info(chalk.yellow(`文件已存在: ${existing.path} (${formatBytes(existing.size)})`));
+          return {
+            lessonId,
+            title: video_info.file_name || lessonId,
+            outputPath: existing.path,
+            sizeBytes: existing.size,
+            skipped: true,
+            format: 'drm',
+          };
         }
-      } catch { /* file doesn't exist, proceed */ }
-
-      spinner.succeed(chalk.green(`${video_info.file_name || lessonId} (DRM加密视频)`));
-      console.log(chalk.gray('检测到 DRM 加密，使用 HLS 分片下载模式'));
-      console.log(chalk.gray(`保存到: ${outputPath}`));
-      console.log();
+      }
 
       if (!video_info.play_sign) {
-        console.log(chalk.red('错误: 未获取到 play_sign，无法下载 DRM 视频'));
-        process.exit(1);
+        throw new Error('未获取到 play_sign，无法下载 DRM 视频');
       }
 
-      const downloadSpinner = ora('正在获取 DRM 播放地址...').start();
-      await downloadDrmVideo(
-        h5Client,
-        koToken,
-        course.app_id,
-        course.user_id,
+      spinner.succeed(chalk.green(`${video_info.file_name || lessonId} (DRM加密视频)`));
+      if (!quiet) {
+        console.log(chalk.gray(options.audioOnly ? '音频模式 (mp3)' : '检测到 DRM 加密，使用 HLS 分片下载模式'));
+        console.log(chalk.gray(`目标目录: ${baseDir}`));
+        console.log();
+      }
+
+      const downloadSpinner = ora({ text: '正在获取 DRM 播放地址...', isSilent: quiet }).start();
+      const { outputPath, streamKey, isHls } = await downloadDrmVideo(
+        ctx.h5Client,
+        ctx.koToken,
+        video_info.app_id || ctx.appId,
+        ctx.userId,
         video_info.play_sign,
-        outputPath,
+        basePath,
         downloadSpinner,
+        { quality: options.quality, audioOnly: options.audioOnly },
       );
 
-      // Try to convert .ts to .mp4 with ffmpeg
       let finalPath = outputPath;
-      if (hasFfmpeg()) {
-        downloadSpinner.text = '正在转换为 mp4...';
-        try {
-          finalPath = convertTsToMp4(outputPath);
-          downloadSpinner.succeed(chalk.green(`下载完成: ${finalPath}`));
-        } catch {
+      if (isHls) {
+        if (hasFfmpeg()) {
+          downloadSpinner.text = '正在转换为 mp4...';
+          try {
+            finalPath = convertTsToMp4(outputPath);
+            downloadSpinner.succeed(chalk.green(`下载完成: ${finalPath}`));
+          } catch {
+            downloadSpinner.succeed(chalk.green(`下载完成: ${outputPath}`));
+            if (!quiet) console.log(chalk.yellow('提示: ffmpeg 转换失败，已保留 .ts 文件'));
+          }
+        } else {
           downloadSpinner.succeed(chalk.green(`下载完成: ${outputPath}`));
-          console.log(chalk.yellow('提示: ffmpeg 转换失败，已保留 .ts 文件'));
+          if (!quiet) {
+            console.log(
+              chalk.yellow('提示: 未检测到 ffmpeg，文件保存为 .ts 格式') + '\n' +
+              chalk.cyan('      macOS: brew install ffmpeg'),
+            );
+          }
         }
       } else {
-        downloadSpinner.succeed(chalk.green(`下载完成: ${outputPath}`));
-        console.log(
-          chalk.yellow('提示: 未检测到 ffmpeg，文件保存为 .ts 格式') + '\n' +
-          chalk.yellow('      安装 ffmpeg 后可自动转为 .mp4:') + '\n' +
-          chalk.cyan('      macOS: brew install ffmpeg') + '\n' +
-          chalk.cyan('      Ubuntu: sudo apt install ffmpeg') + '\n' +
-          chalk.cyan('      Windows: https://ffmpeg.org/download.html'),
-        );
+        downloadSpinner.succeed(chalk.green(`下载完成: ${finalPath}`));
       }
-      return;
+
+      const sizeBytes = existsSync(finalPath) ? statSync(finalPath).size : undefined;
+      return {
+        lessonId,
+        title: video_info.file_name || lessonId,
+        outputPath: finalPath,
+        sizeBytes,
+        skipped: false,
+        format: isHls ? 'drm_hls' : 'drm_direct',
+        stream: streamKey,
+      };
     }
 
-    // Decode video URLs
+    // Non-DRM path
     let urlList: VideoUrlItem[] = [];
     if (video_urls) {
       urlList = decodeVideoUrls(video_urls);
     }
 
     if (urlList.length === 0) {
-      spinner.fail(chalk.yellow('无法解析视频播放地址'));
-      return;
+      throw new Error('无法解析视频播放地址');
     }
 
-    // Select quality
     let selected: VideoUrlItem;
     if (options.quality) {
       const match = urlList.find(
@@ -653,58 +838,196 @@ export async function downloadVideo(
           item.definition_p === options.quality,
       );
       if (!match) {
-        spinner.fail(
-          chalk.red(
-            `未找到清晰度 "${options.quality}"，可用: ${urlList.map((u) => u.definition_name).join(', ')}`,
-          ),
+        throw new Error(
+          `未找到清晰度 "${options.quality}"，可用: ${urlList.map((u) => u.definition_name).join(', ')}`,
         );
-        return;
       }
       selected = match;
     } else {
-      // Default: highest quality (last in list, typically sorted low→high)
       selected = urlList[urlList.length - 1];
     }
 
-    // Prepare output path
-    const courseDir = join('xiaoetong_download', sanitizeFileName(course.title || courseId));
-    const videoName = sanitizeFileName(
-      video_info.file_name
-        ? video_info.file_name.replace(/\.mp4$/i, '')
-        : lessonId,
-    );
     const ext = selected.url.includes('.m3u8') ? '.ts' : '.mp4';
-    const outputPath = join(courseDir, `${videoName}${ext}`);
+    const outputPath = `${basePath}${ext}`;
 
-    // Create directory
-    mkdirSync(courseDir, { recursive: true });
-
-    // Check if file already exists and has content
-    try {
-      const stat = statSync(outputPath);
-      if (stat.size > 0) {
-        spinner.info(chalk.yellow(`文件已存在: ${outputPath} (${formatBytes(stat.size)})`));
-        return;
+    if (!options.force) {
+      const existing = findExistingFile(basePath, ['.mp4', '.ts']);
+      if (existing) {
+        spinner.info(chalk.yellow(`文件已存在: ${existing.path} (${formatBytes(existing.size)})`));
+        return {
+          lessonId,
+          title: video_info.file_name || lessonId,
+          outputPath: existing.path,
+          sizeBytes: existing.size,
+          skipped: true,
+          format: 'direct',
+          stream: selected.definition_name,
+        };
       }
-    } catch { /* file doesn't exist, proceed */ }
+    }
 
     spinner.succeed(
-      chalk.green(
-        `${video_info.file_name || lessonId} (${selected.definition_name})`,
-      ),
+      chalk.green(`${video_info.file_name || lessonId} (${selected.definition_name})`),
     );
+    if (!quiet) {
+      console.log(chalk.gray(`清晰度: ${selected.definition_name} (${selected.definition_p})`));
+      console.log(chalk.gray(`保存到: ${outputPath}`));
+      console.log();
+    }
 
-    // Show quality options
-    console.log(chalk.gray(`清晰度: ${selected.definition_name} (${selected.definition_p})`));
-    console.log(chalk.gray(`保存到: ${outputPath}`));
-    console.log();
-
-    // Download
-    const downloadSpinner = ora('正在下载...').start();
+    const downloadSpinner = ora({ text: '正在下载...', isSilent: quiet }).start();
     await downloadFile(selected.url, outputPath, downloadSpinner);
     downloadSpinner.succeed(chalk.green(`下载完成: ${outputPath}`));
+    const sizeBytes = existsSync(outputPath) ? statSync(outputPath).size : undefined;
+    return {
+      lessonId,
+      title: video_info.file_name || lessonId,
+      outputPath,
+      sizeBytes,
+      skipped: false,
+      format: 'direct',
+      stream: selected.definition_name,
+    };
   } catch (err) {
     spinner.fail(chalk.red(err instanceof Error ? err.message : String(err)));
+    throw err;
+  }
+}
+
+export interface BatchLessonInput {
+  index: number;
+  id: string;
+  title: string;
+  resourceType: number;
+}
+
+export async function downloadBatchWithContext(
+  ctx: DownloadContext,
+  targetCourseId: string,
+  lessons: BatchLessonInput[],
+  options: DownloadOptions = {},
+): Promise<DownloadResult[]> {
+  const downloadable = lessons.filter(
+    (l) => l.resourceType === 3 || l.resourceType === 4 || l.id.startsWith('v_') || l.id.startsWith('l_'),
+  );
+  if (downloadable.length === 0) {
+    throw new Error('该课程中没有可下载的视频/直播回放课时');
+  }
+
+  let selected = downloadable;
+  if (options.range) {
+    const indices = new Set(parseRangeSpec(options.range, downloadable.length));
+    selected = downloadable.filter((_, i) => indices.has(i + 1));
+  }
+
+  if (selected.length === 0) {
+    throw new Error('按指定范围筛选后没有匹配到任何课时');
+  }
+
+  const rootDir = resolveOutputDir(options.outputDir, ctx.title || targetCourseId);
+  const padWidth = Math.max(2, String(downloadable.length).length);
+  const results: DownloadResult[] = [];
+  const errors: Array<{ id: string; title: string; error: string }> = [];
+
+  if (!options.json) {
+    console.log(chalk.cyan(`准备批量下载 ${selected.length} 个课时到: ${rootDir}`));
+    console.log();
+  }
+
+  for (let i = 0; i < selected.length; i++) {
+    const lesson = selected[i];
+    const num = String(lesson.index).padStart(padWidth, '0');
+    const cleanTitle = sanitizeFileName(lesson.title);
+    const lessonDir = options.subfolder ? join(rootDir, `${num} ${cleanTitle}`) : rootDir;
+    const fileName = options.prefixIndex ? `${num}-${cleanTitle}` : undefined;
+
+    if (!options.json) {
+      console.log(chalk.bold(`[${i + 1}/${selected.length}] ${num}. ${lesson.title} (${lesson.id})`));
+    }
+
+    try {
+      const res = await downloadWithContext(ctx, targetCourseId, lesson.id, {
+        ...options,
+        outputDir: lessonDir,
+        fileName,
+      });
+      results.push(res);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push({ id: lesson.id, title: lesson.title, error: msg });
+      if (!options.json) {
+        console.log(chalk.red(`  下载失败，继续下一个: ${msg}`));
+      }
+    }
+
+    if (!options.json && i < selected.length - 1) {
+      console.log();
+    }
+  }
+
+  if (options.json) {
+    console.log(JSON.stringify({
+      course_id: targetCourseId,
+      title: ctx.title,
+      output_dir: rootDir,
+      total: selected.length,
+      succeeded: results.length,
+      failed: errors.length,
+      results,
+      errors,
+    }, null, 2));
+  } else {
+    console.log();
+    console.log(chalk.green(`批量下载结束：成功 ${results.length} / ${selected.length}，失败 ${errors.length}`));
+  }
+
+  if (errors.length > 0 && results.length === 0) {
+    throw new Error(`全部 ${errors.length} 个课时下载失败`);
+  }
+
+  return results;
+}
+
+// ── Main download function (regular courses) ────────────────────────
+
+export async function downloadVideo(
+  courseId: string,
+  lessonId: string | undefined,
+  options: DownloadOptions = {},
+): Promise<void> {
+  try {
+    const { course, h5Client, koToken, cookies } = await getH5AuthContext(courseId);
+    const ctx: DownloadContext = {
+      appId: course.app_id,
+      userId: course.user_id || '',
+      title: course.title || courseId,
+      h5Client,
+      koToken,
+      cookies,
+    };
+
+    if (options.all || options.range || !lessonId) {
+      const tree = await buildTree(h5Client, koToken, course.app_id, courseId, '0');
+      const lessons = flattenLessons(tree).map((l, idx) => ({
+        index: idx + 1,
+        id: l.resourceId || l.id,
+        title: l.title,
+        resourceType: l.resourceType,
+      }));
+      await downloadBatchWithContext(ctx, courseId, lessons, options);
+      return;
+    }
+
+    const res = await downloadWithContext(ctx, courseId, lessonId, options);
+    if (options.json) {
+      console.log(JSON.stringify(res, null, 2));
+    }
+  } catch (err) {
+    if (options.json) {
+      console.log(JSON.stringify({ error: err instanceof Error ? err.message : String(err) }));
+    } else {
+      console.error(chalk.red(`错误: ${err instanceof Error ? err.message : String(err)}`));
+    }
     process.exit(1);
   }
 }

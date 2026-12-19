@@ -130,6 +130,28 @@ function extractRedirectUrl(html: string): string | undefined {
 export interface H5AuthResult {
   koToken: string;
   baseUrl: string;  // e.g. https://appttezzxyn5858.h5.xet.citv.cn
+  cookies: Record<string, string>;
+}
+
+function collectCookies(setCookie: string[] | undefined, jar: Record<string, string>): void {
+  if (!setCookie) return;
+  for (const raw of setCookie) {
+    const kv = raw.split(';')[0];
+    const eq = kv.indexOf('=');
+    if (eq > 0) {
+      const name = kv.slice(0, eq).trim();
+      const val = kv.slice(eq + 1).trim();
+      if (name) jar[name] = val;
+    }
+  }
+}
+
+export function buildCookieHeader(koToken: string, cookies?: Record<string, string>): string {
+  const merged: Record<string, string> = { ...(cookies ?? {}) };
+  if (koToken) merged['ko_token'] = koToken;
+  return Object.entries(merged)
+    .map(([k, v]) => `${k}=${v}`)
+    .join('; ');
 }
 
 function extractBaseUrl(urlStr: string): string {
@@ -138,20 +160,21 @@ function extractBaseUrl(urlStr: string): string {
 }
 
 export async function authenticateH5(gatewayUrl: string): Promise<H5AuthResult> {
+  const cookies: Record<string, string> = {};
+
   // Step 1: fetch gateway URL — returns HTML with JS redirect
   const htmlResp = await axios.get(gatewayUrl, {
     maxRedirects: 0,
     validateStatus: () => true,
   });
+  collectCookies(htmlResp.headers['set-cookie'], cookies);
 
-  const koTokenFromStep1 = extractKoToken(htmlResp.headers['set-cookie']);
+  const koTokenFromStep1 = cookies['ko_token'] || extractKoToken(htmlResp.headers['set-cookie']);
   if (koTokenFromStep1) {
-    // Extract base URL from gateway URL itself
     const gatewayBase = extractBaseUrl(gatewayUrl);
-    // Gateway may redirect, but if ko_token is already here, use the gateway's domain hint
     const redirectUrl = extractRedirectUrl(htmlResp.data as string);
     const baseUrl = redirectUrl ? extractBaseUrl(redirectUrl) : gatewayBase;
-    return { koToken: koTokenFromStep1, baseUrl };
+    return { koToken: koTokenFromStep1, baseUrl, cookies };
   }
 
   // Step 2: extract redirect URL from HTML
@@ -169,10 +192,11 @@ export async function authenticateH5(gatewayUrl: string): Promise<H5AuthResult> 
       maxRedirects: 0,
       validateStatus: () => true,
     });
+    collectCookies(resp.headers['set-cookie'], cookies);
 
-    const koToken = extractKoToken(resp.headers['set-cookie']);
+    const koToken = cookies['ko_token'] || extractKoToken(resp.headers['set-cookie']);
     if (koToken) {
-      return { koToken, baseUrl: extractBaseUrl(currentUrl) };
+      return { koToken, baseUrl: extractBaseUrl(currentUrl), cookies };
     }
 
     const location = resp.headers['location'];
@@ -197,6 +221,11 @@ export interface CatalogItem {
   learn_progress: number;
   section_num?: number;
   study_status?: number;
+  video_length?: number;
+  sort_value?: number;
+  sub_course_id?: string;
+  is_lookback?: number;
+  [key: string]: unknown;
 }
 
 export interface CatalogListData {

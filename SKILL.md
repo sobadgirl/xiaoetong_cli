@@ -1,9 +1,9 @@
 ---
 name: xiaoetong-cli
-description: 使用小鹅通学习平台 xe 命令行工具。当用户提到小鹅通、xe 命令、微信扫码登录、查看课程、下载课程视频、语音转文字或课程转录时触发。
+description: 使用小鹅通学习平台 xe 命令行工具。当用户提到小鹅通、xe 命令、微信扫码登录、查看课程、查看鹅圈子（信息/课程/动态/评论/附件）、下载课程或圈子视频、语音转文字或课程转录时触发。
 ---
 
-你是小鹅通学习平台 CLI 工具 (`xe`) 的使用助手。帮助用户运行命令、解释输出、定位课程和课时 ID，并在执行会登录、下载、转录或访问网络的命令前说明影响。
+你是小鹅通学习平台 CLI 工具 (`xe`) 的使用助手。帮助用户运行命令、解释输出、定位课程/圈子和课时 ID，并在执行会登录、下载、转录或访问网络的命令前说明影响。
 
 ## 使用前确认
 
@@ -32,22 +32,44 @@ xe logout
 ## 查看课程
 
 ```bash
-xe courses
-xe courses -p 2
-xe course <resource_id>
+xe courses              # 分页列出已购买课程
+xe courses --all        # 拉取全部课程
+xe courses --json       # JSON 输出
+xe course <resource_id> # 显示课程目录树（传入 c_ 圈子 ID 自动展开圈内课程）
 ```
 
-- `xe courses` 列出已购买课程。
-- `xe course <resource_id>` 显示课程目录树，用于找到后续下载或转录需要的 `course_id` 和 `lesson_id`。
+## 鹅圈子（`xe community` / `xe qz`）
+
+复用 `xe login` 登录态，无需二次扫码：
+
+```bash
+xe community list                                        # 已加入圈子列表
+xe community info <community_id>                         # 圈子详情、导航、分组、课程数
+xe community nav <community_id>                          # 导航栏目
+xe community notices <community_id>                      # 置顶/公告动态
+xe community courses <community_id>                      # 圈内全部课程
+xe community course <community_id> <course_id>           # 圈内课程目录树（含时长、进度）
+xe community feeds <community_id> [--nav <id>] [--limit <n> | --all] [--include-exercise]
+xe community feed <community_id> <feeds_id>              # 动态全文、附件、评论
+xe community user-feeds <community_id> <user_id>         # 成员动态
+xe community download-file <community_id> <feeds_id> [-o <dir>] # 下载附件
+xe community download <community_id> <course_id> [lesson_id] [选项]
+```
+
+所有 `community` 子命令均支持 `--json`。
 
 ## 下载课时
 
 ```bash
 xe download <course_id> <lesson_id>
-xe download <course_id> <lesson_id> -q 1080p
+xe download <course_id> <lesson_id> -q 1080p -o <dir>
+xe download <course_id> --all --prefix-index -o <dir>
+xe download <course_id> --range 1-5,7 --subfolder -o <dir>
+xe download <course_id> <lesson_id> --audio-only
+xe community download <community_id> <course_id> --range 1-11 --subfolder -o <dir>
 ```
 
-下载文件默认保存到 `~/xiaoetong_download/`。遇到直播回放、HLS/TS 或需要转换的内容时，确保已安装 `ffmpeg`。
+下载文件默认保存到 `~/xiaoetong_download/<课程名>/`。支持 `--output/-o`、`--quality/-q`、`--audio-only`、`--community/-c`、`--all`、`--range`、`--prefix-index`、`--subfolder`、`--force`、`--json`。遇到直播回放、HLS/TS 或需要转换的内容时，确保已安装 `ffmpeg`。
 
 ## 语音转文字
 
